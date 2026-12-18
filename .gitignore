@@ -1,0 +1,31 @@
+# Build
+.build/
+*.app/
+DerivedData/
+
+# Release artifacts
+*.dmg
+*.zip
+
+# macOS
+.DS_Store
+
+# Xcode
+xcuserdata/
+*.xcuserstate
+
+# Local notes / audits (not part of the repo)
+AUDIT*.md
+FIX-*.md
+RENCANA.md
+
+# Logo exploration assets (only assets/AOM-Logo.png is the icon source)
+assets/*
+!assets/AOM-Logo.png
+
+.swiftpm/
+cleanup-archive.sh
+README-draft.md
+gitignore.txt
+*.old
+

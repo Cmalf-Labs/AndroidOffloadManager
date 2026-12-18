@@ -1,0 +1,5 @@
+module CLibMTP [system] {
+    header "include/shim.h"
+    link "mtp"
+    export *
+}
