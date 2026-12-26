@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -6,25 +7,50 @@ final class Session: ObservableObject, Identifiable {
     let id = UUID()
     let slot: Int
     let device = MTPDevice()
-    init(slot: Int) { self.slot = slot; transfer.device = device }
+    private var cancellables: Set<AnyCancellable> = []
+    init(slot: Int) {
+        self.slot = slot
+        transfer.device = device
+        // Perubahan TransferManager (progress, selesai) harus menggambar
+        // ulang SessionView; tanpa ini UI bisa tertahan di state lama
+        // (tombol Cancel + tanpa tombol tutup) sampai ada klik lain.
+        transfer.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+    }
     @Published var info: MTPDevice.Info?
     @Published var statusText = L10n.current.notConnected
     @Published var isBusy = false
     @Published var log: [String] = []
+    /// Total baris log sejak aplikasi dibuka (UI menyimpan 20.000 terakhir).
+    @Published var logTotal = 0
     /// Generasi sesi: naik setiap connect/disconnect. Object ID hanya
     /// berlaku untuk generasi saat ia dikumpulkan (H1).
     private(set) var generation = 0
 
-    /// M13: log dibatasi 500 baris terakhir.
+    /// Log UI dibatasi 20.000 baris terakhir — cukup untuk transfer
+    /// belasan ribu file tanpa bukti transfer hilang di tengah jalan.
     func appendLog(_ line: String) {
+        logTotal += 1
         log.append(line)
-        if log.count > 500 { log.removeFirst(log.count - 500) }
+        if log.count > 20_000 { log.removeFirst(log.count - 20_000) }
     }
+    var logText: String { log.joined(separator: "\n") }
+    func clearLog() { log = []; logTotal = 0 }
     /// Seleksi persisten lintas folder: objectID -> (entry, prefix path relatif)
     @Published var selection: [UInt32: (entry: MTPDevice.Entry, prefix: String)] = [:]
     var selectedIDs: Set<UInt32> { Set(selection.keys) }
     @Published var destination: URL?
     @Published var deleteAfterCopy = false
+    /// Lewati folder cache .thumbnails saat scan (default menyala).
+    @Published var skipCacheFolders = true
+    /// Perkiraan ruang bebas selama transfer: angka connect + byte yang
+    /// sudah terhapus. Di akhir transfer diganti angka resmi perangkat.
+    @Published var freedEstimate: UInt64 = 0
+    var displayFreeSpace: UInt64 {
+        guard let info else { return 0 }
+        return min(info.freeSpace + freedEstimate, info.maxCapacity)
+    }
     let transfer = TransferManager()
 
     var selectedEntries: [MTPDevice.Entry] { selection.values.map(\.entry) }
@@ -40,9 +66,27 @@ final class Session: ObservableObject, Identifiable {
         }
     }
 
+    /// Centang folder akar dari sidebar (path selalu dari root).
+    func toggleRootSelection(_ entry: MTPDevice.Entry, on: Bool) {
+        if on {
+            selection[entry.id] = (entry, MTPDevice.safeComponent(entry.name))
+        } else {
+            selection.removeValue(forKey: entry.id)
+        }
+    }
+    /// Nama folder leluhur yang tercentang, jika isi folder saat ini
+    /// ikut terpilih lewat centang folder induknya.
+    var inheritedFromName: String? {
+        pathStack.first { selection[$0.id] != nil }?.name
+    }
+
     /// Scan seleksi jadi daftar file final. Dipanggil sebelum konfirmasi
     /// supaya jumlah file & total ukuran yang tampil adalah angka asli.
+    /// True selama scan seleksi berjalan (sebelum popup konfirmasi).
+    @Published var isScanning = false
     func scanSelection() async -> (files: [MTPDevice.CollectedFile], folders: [MTPDevice.Entry], scanOK: Bool) {
+        isScanning = true
+        defer { isScanning = false }
         guard let storageID = device.firstStorageID else { return ([], [], false) }
         var collected: [MTPDevice.CollectedFile] = []
         var folders: [MTPDevice.Entry] = []
@@ -55,7 +99,11 @@ final class Session: ObservableObject, Identifiable {
                 }
                 if !ok { scanOK = false }
                 collected.append(contentsOf: files)
-                folders.append(contentsOf: subfolders)
+                // Folder yang dicentang user sendiri TIDAK ikut dihapus:
+                // hanya isinya yang ditransfer+dihapus, folder akarnya
+                // tetap ada di Android. Subfolder kosong di dalamnya
+                // tetap dibersihkan.
+                folders.append(contentsOf: subfolders.filter { $0.id != entry.id })
                 appendLog(L10n.current.folderQueued(entry.name, files.count))
             } else {
                 collected.append(.init(entry: entry, relativePath: prefix))
@@ -63,31 +111,112 @@ final class Session: ObservableObject, Identifiable {
         }
         var seenIDs = Set<UInt32>()
         collected = collected.filter { seenIDs.insert($0.entry.id).inserted }
+        if skipCacheFolders {
+            let before = collected.count
+            collected = collected.filter { item in
+                !item.relativePath.split(separator: "/")
+                    .contains { $0.lowercased() == ".thumbnails" }
+            }
+            let skipped = before - collected.count
+            if skipped > 0 { appendLog(L10n.current.cacheSkipped(skipped)) }
+            folders.removeAll { $0.name.lowercased() == ".thumbnails" }
+        }
         var seenFolders = Set<UInt32>()
         folders = folders.filter { seenFolders.insert($0.id).inserted }
         return (collected, folders, scanOK)
     }
 
-    func startTransfer(collected: [MTPDevice.CollectedFile], folders: [MTPDevice.Entry]) {
-        guard let destination, !collected.isEmpty else { return }
-        let mode: TransferManager.Mode = deleteAfterCopy ? .copyAndDelete : .copyOnly
+    private var lastRunDestination: URL?
+    private var lastRunDelete = false
+    func startTransfer(collected: [MTPDevice.CollectedFile], folders: [MTPDevice.Entry],
+                       destinationOverride: URL? = nil, deleteOverride: Bool? = nil) {
+        guard let destination = destinationOverride ?? destination, !collected.isEmpty else { return }
+        let deleteAfter = deleteOverride ?? deleteAfterCopy
+        lastRunDestination = destination
+        lastRunDelete = deleteAfter
+        let mode: TransferManager.Mode = deleteAfter ? .copyAndDelete : .copyOnly
         let gen = generation
+        // Folder yang sedang dibuka bisa ikut terhapus (mis. Pictures
+        // dicentang dari sidebar saat berada di dalamnya); reload-nya
+        // akan gagal PTP 02f6 karena object ID-nya sudah tidak ada.
+        let currentFolderMayBeDeleted = deleteAfter
+            && pathStack.contains { selection[$0.id] != nil }
+        freedEstimate = 0
         Task {
             let succeeded = await transfer.run(
                 collected: collected, folders: folders, destination: destination, mode: mode,
-                isSessionValid: { [weak self] in self?.generation == gen }
+                isSessionValid: { [weak self] in self?.generation == gen },
+                onDeleted: { [weak self] bytes in self?.freedEstimate += bytes }
             ) { [weak self] line in
                 self?.appendLog(line)
             }
             // M9: hanya item sukses yang dibersihkan dari seleksi.
             for id in succeeded { self.selection.removeValue(forKey: id) }
-            if deleteAfterCopy { self.loadFolder(parentID: self.pathStack.last?.id ?? 0xFFFF_FFFF) }
+            // Angka resmi ruang bebas dari perangkat menggantikan perkiraan.
+            self.refreshStorageInfo()
+            if deleteAfter {
+                if currentFolderMayBeDeleted {
+                    self.pathStack = []
+                    self.loadFolder(parentID: 0xFFFF_FFFF)
+                } else {
+                    self.loadFolder(parentID: self.pathStack.last?.id ?? 0xFFFF_FFFF)
+                }
+            }
+        }
+    }
+
+    /// Ulangi hanya item yang gagal pada run terakhir.
+    func retryFailed() {
+        let failed = transfer.failedCollected
+        guard !failed.isEmpty, !transfer.isRunning else { return }
+        // Retry memakai tujuan + mode run aslinya, bukan toggle saat ini.
+        startTransfer(collected: failed, folders: [],
+                      destinationOverride: lastRunDestination,
+                      deleteOverride: lastRunDelete)
+    }
+
+    func refreshStorageInfo() {
+        let gen = generation
+        device.refreshStorage { [weak self] result in
+            guard let self, self.generation == gen, let result,
+                  var info = self.info else { return }
+            info.freeSpace = result.free
+            info.maxCapacity = result.max
+            self.info = info
+            self.freedEstimate = 0
         }
     }
 
     // Browser
     @Published var entries: [MTPDevice.Entry] = []
+    /// Isi root storage, untuk sidebar folder akar.
+    @Published var rootEntries: [MTPDevice.Entry] = []
     @Published var pathStack: [(id: UInt32, name: String)] = []
+    enum SortKey { case name, size, modified }
+    @Published var sortKey: SortKey = .size
+    @Published var sortAscending = false
+    var sortedEntries: [MTPDevice.Entry] {
+        entries.sorted { a, b in
+            if a.isFolder != b.isFolder { return a.isFolder }
+            let result: Bool
+            switch sortKey {
+            case .name: result = a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .size: result = a.size < b.size
+            case .modified: result = a.modified < b.modified
+            }
+            return sortAscending ? result : !result
+        }
+    }
+    func toggleSort(_ key: SortKey) {
+        if sortKey == key { sortAscending.toggle() }
+        else { sortKey = key; sortAscending = key == .name }
+    }
+    /// Lompat ke folder akar dari sidebar.
+    func openRootFolder(_ entry: MTPDevice.Entry) {
+        guard entry.isFolder else { return }
+        pathStack = [(entry.id, entry.name)]
+        loadFolder(parentID: entry.id)
+    }
     var currentPath: String {
         pathStack.isEmpty ? "/" : "/" + pathStack.map(\.name).joined(separator: "/")
     }
@@ -104,6 +233,7 @@ final class Session: ObservableObject, Identifiable {
             switch result {
             case .success(let info):
                 self.info = info
+                self.freedEstimate = 0
                 self.statusText = L10n.current.connectedTo(info.name)
                 self.appendLog(L10n.current.connected("\(info.manufacturer) \(info.model)", info.storageDescription))
                 self.pathStack = []
@@ -122,6 +252,7 @@ final class Session: ObservableObject, Identifiable {
         device.disconnect()
         info = nil
         entries = []
+        rootEntries = []
         pathStack = []
         statusText = L10n.current.disconnected
     }
@@ -157,6 +288,7 @@ final class Session: ObservableObject, Identifiable {
             switch result {
             case .success(let entries):
                 self.entries = entries
+                if parentID == 0xFFFF_FFFF { self.rootEntries = entries }
             case .failure(let error):
                 self.appendLog(L10n.current.readFolderFailed(error.localizedDescription))
             }
@@ -184,6 +316,18 @@ final class RootState: ObservableObject {
     var l: L10n { L10n(lang: lang) }
     @Published var detected = 0
     @Published var isSending = false
+    private var cancellables: Set<AnyCancellable> = []
+
+    init() {
+        // Label tab Device 1/2 harus langsung berubah jadi nama HP saat
+        // connect selesai, tanpa menunggu Refresh: teruskan perubahan
+        // info sesi ke RootState supaya Picker ikut digambar ulang.
+        for session in sessions {
+            session.$info
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &cancellables)
+        }
+    }
 
     /// Hubungkan sesi ini ke HP pertama yang belum dibuka sesi lain.
     func connectSession(_ session: Session) {
@@ -308,14 +452,15 @@ final class RootState: ObservableObject {
                 takenByParent[destParent, default: []].insert(finalName.lowercased())
                 let local = staging.appendingPathComponent(
                     "\(item.entry.id)-" + MTPDevice.safeComponent(item.entry.name))
-                let ok = await withCheckedContinuation { cont in
+                let (ok, fetchError) = await withCheckedContinuation { cont in
                     source.device.download(objectID: item.entry.id, to: local.path,
                                            progress: { _, _ in true },
-                                           completion: { cont.resume(returning: $0) })
+                                           completion: { cont.resume(returning: ($0, $1)) })
                 }
                 guard ok else {
                     try? FileManager.default.removeItem(at: local)
-                    source.appendLog(L10n.current.fetchFailed(item.entry.name))
+                    source.appendLog(L10n.current.fetchFailed(item.entry.name)
+                        + (fetchError.map { ": \($0)" } ?? ""))
                     continue
                 }
                 guard source.generation == sourceGen, target.generation == targetGen else {

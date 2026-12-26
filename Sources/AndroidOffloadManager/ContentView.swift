@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject var root: RootState
@@ -134,6 +135,9 @@ struct SessionView: View {
     var mode: RootState.Mode
     enum Drawer { case log, queue }
     @State private var drawer: Drawer?
+    @State private var failedOnly = false
+    @State private var logSearch = ""
+    @State private var progressDismissed = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -160,7 +164,7 @@ struct SessionView: View {
     // MARK: Drawer overlay — log/antrean melayang, browser tidak menyusut
     private var drawerBar: some View {
         HStack(spacing: 10) {
-            drawerButton(.log, label: "\(root.l.log) (\(state.log.count))",
+            drawerButton(.log, label: "\(root.l.log) (\(state.logTotal))",
                          icon: "list.bullet.rectangle")
             if !state.transfer.jobs.isEmpty {
                 drawerButton(.queue,
@@ -187,7 +191,7 @@ struct SessionView: View {
     private func drawerPanel(_ which: Drawer) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(which == .log ? "\(root.l.log) (\(state.log.count))"
+                Text(which == .log ? "\(root.l.log) (\(state.logTotal))"
                                    : "\(root.l.queue) (\(state.transfer.jobs.count))")
                     .font(.headline)
                 Spacer()
@@ -197,10 +201,32 @@ struct SessionView: View {
                 }
                 .buttonStyle(.plain)
             }
+            HStack(spacing: 10) {
+                Toggle(root.l.failedOnly, isOn: $failedOnly)
+                    .toggleStyle(.checkbox)
+                if which == .log {
+                    TextField(root.l.searchLog, text: $logSearch)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 200)
+                    Spacer()
+                    Button(root.l.clearLog) { state.clearLog() }
+                    Button(root.l.exportLog) { exportLog() }
+                } else {
+                    Spacer()
+                    Button(root.l.clearQueue) { state.transfer.reset(); drawer = nil }
+                        .disabled(state.transfer.isRunning)
+                    Text(root.l.summaryLine(success: state.transfer.successCount,
+                                            failed: state.transfer.failedCount,
+                                            skipped: state.transfer.skippedCount,
+                                            deleted: state.transfer.deletedCount,
+                                            freed: formatBytes(state.transfer.freedBytes)))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if which == .log {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(state.log.enumerated()), id: \.offset) { _, line in
+                        ForEach(Array(filteredLog.enumerated()), id: \.offset) { _, line in
                             Text(line).font(.system(.caption, design: .monospaced))
                                 .textSelection(.enabled)
                         }
@@ -208,14 +234,32 @@ struct SessionView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                List(state.transfer.jobs) { job in
-                    HStack {
-                        Text(job.name).lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Text(job.state).foregroundStyle(.secondary)
+                ScrollViewReader { proxy in
+                    List(filteredJobs) { job in
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(job.name).lineLimit(1).truncationMode(.middle)
+                                if let detail = job.detail {
+                                    Text(detail).font(.caption)
+                                        .foregroundStyle(job.isFailed ? Color.red : Color.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer()
+                            Text(formatBytes(job.size))
+                                .foregroundStyle(.secondary).monospacedDigit()
+                            Text(job.state)
+                                .foregroundStyle(job.isFailed ? Color.red : Color.secondary)
+                        }
+                        .id(job.id)
+                    }
+                    .listStyle(.plain)
+                    .onChange(of: state.transfer.currentJobID) { _, id in
+                        if let id, !failedOnly {
+                            withAnimation { proxy.scrollTo(id, anchor: .center) }
+                        }
                     }
                 }
-                .listStyle(.plain)
             }
         }
         .padding(16)
@@ -232,6 +276,33 @@ struct SessionView: View {
         .padding(.bottom, 52)
     }
 
+    private var filteredLog: [String] {
+        var lines = state.log
+        if failedOnly {
+            lines = lines.filter {
+                $0.localizedCaseInsensitiveContains("gagal")
+                    || $0.localizedCaseInsensitiveContains("failed")
+            }
+        }
+        if !logSearch.isEmpty {
+            lines = lines.filter { $0.localizedCaseInsensitiveContains(logSearch) }
+        }
+        return lines
+    }
+
+    private var filteredJobs: [TransferManager.Job] {
+        failedOnly ? state.transfer.jobs.filter(\.isFailed) : state.transfer.jobs
+    }
+
+    private func exportLog() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "AndroidOffloadManager-log.txt"
+        panel.allowedContentTypes = [.plainText]
+        if panel.runModal() == .OK, let url = panel.url {
+            try? state.logText.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
     // MARK: Header ringkas: nama HP + storage + tombol, satu blok
     private var header: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -244,7 +315,9 @@ struct SessionView: View {
                 if let info = state.info {
                     HStack(spacing: 8) {
                         ProgressView(value: usedFraction(info)).frame(width: 140)
-                        Text("\(root.l.freeOf) \(formatBytes(info.freeSpace)) \(root.l.of) \(formatBytes(info.maxCapacity))")
+                        Text("\(root.l.freeOf) \(formatBytes(state.displayFreeSpace)) \(root.l.of) \(formatBytes(info.maxCapacity))"
+                             + (state.transfer.isRunning && state.freedEstimate > 0
+                                ? " (\(root.l.estimated))" : ""))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
@@ -285,52 +358,148 @@ struct SessionView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: Browser — ruang fleksibel terbesar
+    // MARK: Browser — sidebar folder akar + kolom Nama/Ukuran/Diubah
     private var browser: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Button { state.goRoot() } label: { Image(systemName: "house") }
-                        .disabled(state.pathStack.isEmpty)
-                    Button { state.goUp() } label: { Image(systemName: "chevron.up") }
-                        .disabled(state.pathStack.isEmpty)
-                    Text(state.currentPath)
-                        .font(.system(.callout, design: .monospaced))
-                        .lineLimit(1).truncationMode(.head)
-                    Spacer()
-                    if !state.selection.isEmpty {
-                        Button("\(root.l.clearSelection) (\(state.selection.count))") {
-                            state.selection = [:]
-                        }
-                        .buttonStyle(.link)
-                    }
-                    Text("\(state.entries.count) \(root.l.items)").foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 0) {
+                // Di root sidebar disembunyikan: tabel utama sudah berisi
+                // folder yang sama persis, dobel hanya bikin ambigu.
+                if !state.pathStack.isEmpty {
+                    sidebar
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    Divider()
                 }
-                List(state.entries) { entry in
-                    HStack {
-                        Toggle("", isOn: Binding(
-                            get: { state.selectedIDs.contains(entry.id) },
-                            set: { on in state.toggleSelection(entry, on: on) }))
-                        .toggleStyle(.checkbox).labelsHidden()
-                        Image(systemName: entry.isFolder ? "folder.fill" : "doc")
-                            .foregroundStyle(entry.isFolder ? .blue : .secondary)
-                        Text(entry.name).lineLimit(1)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button { state.goRoot() } label: { Image(systemName: "house") }
+                            .disabled(state.pathStack.isEmpty)
+                        Button { state.goUp() } label: { Image(systemName: "chevron.up") }
+                            .disabled(state.pathStack.isEmpty)
+                        Text(state.currentPath)
+                            .font(.system(.callout, design: .monospaced))
+                            .lineLimit(1).truncationMode(.head)
+                        if state.isBusy {
+                            ProgressView().controlSize(.small)
+                        }
                         Spacer()
-                        if !entry.isFolder {
-                            Text(formatBytes(entry.size))
-                                .foregroundStyle(.secondary).monospacedDigit()
+                        if !state.selection.isEmpty {
+                            Button("\(root.l.clearSelection) (\(state.selection.count))") {
+                                state.selection = [:]
+                            }
+                            .buttonStyle(.link)
                         }
-                        if entry.isFolder {
-                            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-                        }
+                        Text("\(state.entries.count) \(root.l.items)").foregroundStyle(.secondary)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture { if entry.isFolder { state.openFolder(entry) } }
+                    columnHeader
+                    List(state.sortedEntries) { entry in
+                        HStack(spacing: 8) {
+                            let inherited = state.inheritedFromName != nil
+                                && !state.selectedIDs.contains(entry.id)
+                            Toggle("", isOn: Binding(
+                                get: { inherited || state.selectedIDs.contains(entry.id) },
+                                set: { on in state.toggleSelection(entry, on: on) }))
+                            .toggleStyle(.checkbox).labelsHidden()
+                            .disabled(inherited)
+                            .opacity(inherited ? 0.45 : 1)
+                            Image(systemName: entry.isFolder ? "folder.fill" : "doc")
+                                .foregroundStyle(entry.isFolder ? .blue : .secondary)
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(entry.name).lineLimit(1).truncationMode(.middle)
+                                if inherited, let from = state.inheritedFromName {
+                                    Text(root.l.includedFrom(from))
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(entry.isFolder ? "—" : formatBytes(entry.size))
+                                .foregroundStyle(.secondary).monospacedDigit()
+                                .frame(width: 90, alignment: .trailing)
+                            Text(entry.modified.formatted(date: .abbreviated, time: .shortened))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 150, alignment: .trailing)
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(entry.isFolder ? Color.secondary : Color.clear)
+                                .frame(width: 12)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { if entry.isFolder { state.openFolder(entry) } }
+                    }
                 }
+                .padding(.leading, state.pathStack.isEmpty ? 0 : 10)
             }
+            .animation(.easeInOut(duration: 0.22), value: state.pathStack.isEmpty)
             .padding(4)
         }
         .frame(maxHeight: .infinity)
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            sidebarRow(icon: "internaldrive", name: root.l.internalStorage,
+                       active: state.pathStack.isEmpty) { state.goRoot() }
+            ForEach(state.rootEntries.filter(\.isFolder)) { entry in
+                HStack(spacing: 2) {
+                    Toggle("", isOn: Binding(
+                        get: { state.selectedIDs.contains(entry.id) },
+                        set: { on in state.toggleRootSelection(entry, on: on) }))
+                    .toggleStyle(.checkbox).labelsHidden()
+                    sidebarRow(icon: "folder.fill", name: entry.name,
+                               active: state.pathStack.first?.id == entry.id) {
+                        state.openRootFolder(entry)
+                    }
+                }
+            }
+            Spacer()
+        }
+        .frame(width: 180, alignment: .leading)
+        .padding(.trailing, 8)
+    }
+
+    private func sidebarRow(icon: String, name: String, active: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                    .frame(width: 18)
+                Text(name).lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 7)
+                .fill(active ? Color.accentColor.opacity(0.18) : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var columnHeader: some View {
+        HStack(spacing: 8) {
+            Spacer().frame(width: 20 + 18)
+            sortButton(root.l.colName, key: .name)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            sortButton(root.l.colSize, key: .size)
+                .frame(width: 90, alignment: .trailing)
+            sortButton(root.l.colModified, key: .modified)
+                .frame(width: 150, alignment: .trailing)
+            Spacer().frame(width: 12)
+        }
+        .font(.caption).foregroundStyle(.secondary)
+        .padding(.horizontal, 4)
+    }
+
+    private func sortButton(_ title: String, key: Session.SortKey) -> some View {
+        Button { state.toggleSort(key) } label: {
+            HStack(spacing: 3) {
+                Text(title)
+                if state.sortKey == key {
+                    Image(systemName: state.sortAscending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                }
+            }
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: Transfer bar + jobs hide/show
@@ -343,7 +512,11 @@ struct SessionView: View {
                         Text(state.destination?.path ?? root.l.noDestination)
                             .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        Toggle(root.l.deleteAfter, isOn: $state.deleteAfterCopy)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle(root.l.skipCache, isOn: $state.skipCacheFolders)
+                                .disabled(state.transfer.isRunning)
+                            Toggle(root.l.deleteAfter, isOn: $state.deleteAfterCopy)
+                        }
                     }
                 } else {
                     HStack {
@@ -360,14 +533,23 @@ struct SessionView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     if state.transfer.isRunning {
-                        ProgressView(value: state.transfer.currentProgress).frame(width: 160)
                         Button(root.l.cancel) { state.transfer.cancel() }
                     } else {
-                        if mode == .phoneToPhone {
+                        if mode == .phoneToPhone && root.isSending {
+                            HStack(spacing: 7) {
+                                ProgressView().controlSize(.small)
+                                Text(root.l.scanning).foregroundStyle(.secondary)
+                            }
+                        } else if mode == .phoneToPhone {
                             Button(root.l.sendOther) { root.sendToOtherPhone() }
                                 .disabled(state.selection.isEmpty
                                           || root.sessions[1 - root.activeTab].info == nil)
                                 .keyboardShortcut(.defaultAction)
+                        } else if state.isScanning {
+                            HStack(spacing: 7) {
+                                ProgressView().controlSize(.small)
+                                Text(root.l.scanning).foregroundStyle(.secondary)
+                            }
                         } else {
                             Button(state.deleteAfterCopy ? root.l.copyDelete : root.l.copy) { confirmAndStart() }
                                 .disabled(state.destination == nil || state.selection.isEmpty)
@@ -375,9 +557,69 @@ struct SessionView: View {
                         }
                     }
                 }
+                if mode == .backup && state.transfer.totalFiles > 0 && !progressDismissed {
+                    progressPanel
+                }
             }
             .padding(4)
         }
+    }
+
+    private var progressPanel: some View {
+        let tr = state.transfer
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Text("\(Int((tr.overallProgress * 100).rounded()))%")
+                    .font(.title3).bold().monospacedDigit()
+                ProgressView(value: tr.overallProgress)
+                if !tr.isRunning && tr.failedCount > 0 {
+                    Button(root.l.retryFailed) { state.retryFailed(); drawer = .queue }
+                }
+                if !tr.isRunning {
+                    Button { progressDismissed = true } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            HStack(spacing: 10) {
+                Text(root.l.progressLine(
+                    files: "\(tr.doneFiles)/\(tr.totalFiles)",
+                    bytes: "\(formatBytes(min(tr.processedBytes + tr.currentSent, tr.totalBytes))) / \(formatBytes(tr.totalBytes))"))
+                    .monospacedDigit()
+                if tr.isRunning {
+                    Text(root.l.speedEta(
+                        speed: formatBytes(UInt64(max(tr.speedBps, 0))) + "/s",
+                        eta: tr.etaSeconds.map(formatDuration)))
+                        .foregroundStyle(.secondary).monospacedDigit()
+                } else {
+                    Text(root.l.summaryLine(success: tr.successCount, failed: tr.failedCount,
+                                            skipped: tr.skippedCount, deleted: tr.deletedCount,
+                                            freed: formatBytes(tr.freedBytes)))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .font(.caption)
+            if tr.isRunning && tr.doneFiles >= tr.totalFiles && tr.totalFiles > 0 {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.small)
+                    Text(root.l.finishing).font(.caption).foregroundStyle(.secondary)
+                }
+            } else if tr.isRunning && !tr.currentName.isEmpty {
+                Text(tr.currentName)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        }
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total)d" }
+        if total < 3600 { return "\(total / 60)m \(total % 60)d" }
+        return "\(total / 3600)j \((total % 3600) / 60)m"
     }
 
     private func pickDestination() {
@@ -442,6 +684,7 @@ struct SessionView: View {
             alert.addButton(withTitle: state.deleteAfterCopy ? root.l.copyDelete : root.l.copy)
             alert.addButton(withTitle: root.l.cancel)
             guard alert.runModal() == .alertFirstButtonReturn else { return }
+            progressDismissed = false
             drawer = .queue
             state.startTransfer(collected: collected, folders: folders)
         }
@@ -449,7 +692,7 @@ struct SessionView: View {
 
     private func usedFraction(_ info: MTPDevice.Info) -> Double {
         guard info.maxCapacity > 0 else { return 0 }
-        return Double(info.maxCapacity - info.freeSpace) / Double(info.maxCapacity)
+        return Double(info.maxCapacity - state.displayFreeSpace) / Double(info.maxCapacity)
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {
@@ -457,6 +700,9 @@ struct SessionView: View {
     }
 }
 
+
+/// Kartu mode interaktif: hover menyalakan glossy berwarna khas
+/// (biru Finder / hijau Android) seperti kartu CleanMyMac.
 struct ModeCardView: View {
     let icon: String
     let title: String

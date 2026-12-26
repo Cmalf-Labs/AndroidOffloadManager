@@ -36,6 +36,9 @@ Android Offload Manager is a lightweight, reliable macOS tool designed to seamle
 
 - **Zero-Setup & Self-Contained** — Bundles `libmtp` and `libusb` internally; no ADB, Developer Mode, Homebrew, or extra dependencies required.
 - **Bilingual UI** — Full interface support for English and Bahasa Indonesia.
+- **Live Progress** — Byte-based progress with speed, ETA, per-file status, and a clear end-of-transfer summary.
+- **Root-Folder Sidebar** — Jump between top-level folders and select a whole folder with one checkbox.
+- **Cache-Aware** — Optionally skips `.thumbnails` cache folders so backups stay clean.
 - **Built-in Updates** — Automatically checks for new releases via GitHub Releases.
 
 ## Requirements

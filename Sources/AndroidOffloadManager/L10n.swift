@@ -151,8 +151,18 @@ extension L10n {
     func sizeMismatchLog(_ name: String, _ got: UInt64, _ want: UInt64) -> String {
         t("Ukuran tidak cocok \(name): \(got) vs \(want).", "Size mismatch \(name): \(got) vs \(want).")
     }
-    func failedAfterRetries(_ name: String) -> String {
-        t("Gagal \(name) setelah 3x percobaan.", "Failed \(name) after 3 attempts.")
+    func failedAfterRetries(_ name: String, _ reason: String) -> String {
+        t("Gagal \(name) setelah 3x percobaan: \(reason)",
+          "Failed \(name) after 3 attempts: \(reason)")
+    }
+    var unknownMTPError: String {
+        t("perangkat tidak memberi alasan (error MTP kosong)",
+          "device gave no reason (empty MTP error)")
+    }
+    func transferSummary(success: Int, failed: Int, skipped: Int, deleted: Int, freed: UInt64) -> String {
+        let freedText = ByteCountFormatter.string(fromByteCount: Int64(freed), countStyle: .file)
+        return t("Ringkasan: \(success) sukses, \(failed) gagal, \(skipped) dilewati, \(deleted) terhapus dari Android (\(freedText) bebas).",
+                 "Summary: \(success) succeeded, \(failed) failed, \(skipped) skipped, \(deleted) deleted from Android (\(freedText) freed).")
     }
     func emptyFolderDeleted(_ name: String) -> String {
         t("Folder kosong dihapus: \(name)", "Empty folder deleted: \(name)")
@@ -163,8 +173,9 @@ extension L10n {
     func deletedFromAndroid(_ name: String) -> String {
         t("Dihapus dari Android: \(name)", "Deleted from Android: \(name)")
     }
-    func deleteFromAndroidFailed(_ name: String) -> String {
-        t("Gagal menghapus \(name) dari Android.", "Failed to delete \(name) from Android.")
+    func deleteFromAndroidFailed(_ name: String, _ reason: String) -> String {
+        t("Gagal menghapus \(name) dari Android: \(reason)",
+          "Failed to delete \(name) from Android: \(reason)")
     }
 
     var noDevice: String {
@@ -188,7 +199,7 @@ extension L10n {
         t("Android Offload Manager adalah aplikasi macOS ringan dan andal yang dirancang khusus untuk mengosongkan memori HP Android serta mentransfer file antar-perangkat dengan mudah. Hubungkan via kabel USB standar (MTP) tanpa perlu mengaktifkan USB debugging atau mode developer/pengembang yang rumit. Pindahkan foto, video, dan dokumen ke Mac secara aman dengan teknologi salin terverifikasi (Verified Copy) sebelum menghapus file, atau transfer data antar-HP Android secara langsung dengan Mac sebagai jembatannya.",
           "Android Offload Manager is a lightweight, reliable macOS tool designed to seamlessly free up storage on your Android device and transfer files between devices. Connect via standard USB (MTP) without enabling USB debugging, developer mode, or complex ADB setup. Securely offload high-volume photos, videos, and documents to your Mac with verified copy-and-delete technology, or effortlessly transfer files between Android devices using your Mac as a bridge.")
     }
-    var versionLine: String { t("Versi 1.0.0", "Version 1.0.0") }
+    var versionLine: String { t("Versi 1.1.0", "Version 1.1.0") }
     var donateTitle: String { t("Dukung pengembangan", "Support development") }
     var donateBody: String {
         t("App ini gratis. Kalau bermanfaat, donasi seikhlasnya lewat QR di bawah sangat membantu pengembangan berikutnya.",
@@ -270,4 +281,63 @@ extension L10n {
           "Update app verification failed (identity/version/architecture/codesign).")
     }
     var updateBadURL: String { t("URL unduhan pembaruan tidak valid", "Invalid update download URL") }
+}
+
+extension L10n {
+    var skipCache: String {
+        t("Lewati folder cache (.thumbnails)", "Skip cache folders (.thumbnails)")
+    }
+    func cacheSkipped(_ n: Int) -> String {
+        t("\(n) file cache .thumbnails dilewati (tidak di-backup, tidak dihapus).",
+          "\(n) .thumbnails cache files skipped (not backed up, not deleted).")
+    }
+    var estimated: String { t("perkiraan", "estimated") }
+    var failedOnly: String { t("Gagal saja", "Failed only") }
+    var exportLog: String { t("Ekspor Log…", "Export Log…") }
+    var searchLog: String { t("Cari di log", "Search log") }
+    var retryFailed: String { t("Coba Lagi yang Gagal", "Retry Failed") }
+    func progressLine(files: String, bytes: String) -> String {
+        t("File \(files) · \(bytes)", "Files \(files) · \(bytes)")
+    }
+    func speedEta(speed: String, eta: String?) -> String {
+        if let eta { return t("\(speed) · sisa ±\(eta)", "\(speed) · ±\(eta) left") }
+        return speed
+    }
+    func summaryLine(success: Int, failed: Int, skipped: Int, deleted: Int, freed: String) -> String {
+        t("\(success) sukses · \(failed) gagal · \(skipped) dilewati · \(deleted) terhapus (\(freed) bebas)",
+          "\(success) done · \(failed) failed · \(skipped) skipped · \(deleted) deleted (\(freed) freed)")
+    }
+}
+
+extension L10n {
+    var clearLog: String { t("Bersihkan Log", "Clear Log") }
+    var clearQueue: String { t("Bersihkan Antrean", "Clear Queue") }
+    var internalStorage: String { t("Penyimpanan Internal", "Internal Storage") }
+    var colName: String { t("Nama", "Name") }
+    var colSize: String { t("Ukuran", "Size") }
+    var colModified: String { t("Diubah", "Modified") }
+}
+
+extension L10n {
+    func includedFrom(_ name: String) -> String {
+        t("termasuk dari \(name)", "included via \(name)")
+    }
+}
+
+extension L10n {
+    var scanning: String { t("Memindai file…", "Scanning files…") }
+}
+
+extension L10n {
+    var finishing: String {
+        t("Menyelesaikan (hapus folder kosong + refresh storage)…",
+          "Finishing (removing empty folders + refreshing storage)…")
+    }
+}
+
+extension L10n {
+    func allDevicesInUse(_ n: Int) -> String {
+        t("Tidak ada perangkat lain yang bisa dihubungkan: \(n) perangkat terdeteksi dan semuanya sudah dipakai tab lain. Colok HP kedua lewat USB, aktifkan mode Transfer File, lalu klik Connect lagi.",
+          "No other device available to connect: \(n) device(s) detected and all are already in use by the other tab. Plug in a second phone via USB, enable File Transfer mode, then click Connect again.")
+    }
 }

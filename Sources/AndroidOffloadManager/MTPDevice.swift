@@ -42,12 +42,15 @@ final class MTPDevice {
     enum MTPError: LocalizedError {
         case noDevice
         case openFailed
+        case allDevicesInUse(Int)
         var errorDescription: String? {
             switch self {
             case .noDevice:
                 return L10n.current.noDevice
             case .openFailed:
                 return L10n.current.openFailed
+            case .allDevicesInUse(let n):
+                return L10n.current.allDevicesInUse(n)
             }
         }
     }
@@ -72,7 +75,15 @@ final class MTPDevice {
                 let identity = "\(rawDevices[i].bus_location):\(rawDevices[i].devnum)"
                 if !excluding.contains(identity) { chosen = i; break }
             }
-            guard let chosen, let opened = LIBMTP_Open_Raw_Device_Uncached(&rawDevices[chosen]) else {
+            guard let chosen else {
+                // Semua device terdeteksi sudah dibuka tab lain — ini
+                // bukan kegagalan membuka, memang tidak ada HP kedua.
+                DispatchQueue.main.async {
+                    completion(.failure(MTPError.allDevicesInUse(Int(count))))
+                }
+                return
+            }
+            guard let opened = LIBMTP_Open_Raw_Device_Uncached(&rawDevices[chosen]) else {
                 DispatchQueue.main.async { completion(.failure(MTPError.openFailed)) }
                 return
             }
@@ -177,14 +188,37 @@ extension MTPDevice {
 }
 
 extension MTPDevice {
-    /// Download satu file ke path lokal (tulis ke .partial dulu oleh caller).
-    /// Progress callback dari queue MTP; return true jika sukses.
-    func download(objectID: UInt32, to localPath: String,
-                  progress: @escaping (UInt64, UInt64) -> Bool,
-                  completion: @escaping (Bool) -> Void) {
+    /// Ambil pesan error teratas dari error stack libmtp lalu bersihkan.
+    /// Harus dipanggil di serial queue, sebelum operasi libmtp berikutnya.
+    private func popErrorText() -> String? {
+        guard let device, let err = LIBMTP_Get_Errorstack(device) else { return nil }
+        let message = err.pointee.error_text.map { String(cString: $0) }
+        LIBMTP_Clear_Errorstack(device)
+        return message
+    }
+
+    /// Baca ulang info storage (ruang bebas/kapasitas) dari perangkat.
+    func refreshStorage(completion: @escaping ((free: UInt64, max: UInt64)?) -> Void) {
         queue.async { [self] in
             guard let device else {
-                DispatchQueue.main.async { completion(false) }
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            _ = LIBMTP_Get_Storage(device, LIBMTP_STORAGE_SORTBY_NOTSORTED)
+            let storage = device.pointee.storage
+            let result = storage.map { (free: $0.pointee.FreeSpaceInBytes, max: $0.pointee.MaxCapacity) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Download satu file ke path lokal (tulis ke .partial dulu oleh caller).
+    /// Progress callback dari queue MTP; completion (sukses, alasan gagal).
+    func download(objectID: UInt32, to localPath: String,
+                  progress: @escaping (UInt64, UInt64) -> Bool,
+                  completion: @escaping (Bool, String?) -> Void) {
+        queue.async { [self] in
+            guard let device else {
+                DispatchQueue.main.async { completion(false, L10n.current.deviceNotConnected) }
                 return
             }
             final class Box { var cb: (UInt64, UInt64) -> Bool; init(_ cb: @escaping (UInt64, UInt64) -> Bool) { self.cb = cb } }
@@ -197,20 +231,20 @@ extension MTPDevice {
                 return box.cb(sent, total) ? 0 : 1
             }, ctx)
             Unmanaged<Box>.fromOpaque(ctx).release()
-            if result != 0 { LIBMTP_Clear_Errorstack(device) }
-            DispatchQueue.main.async { completion(result == 0) }
+            let errorText = result != 0 ? popErrorText() : nil
+            DispatchQueue.main.async { completion(result == 0, errorText) }
         }
     }
 
-    func deleteObject(objectID: UInt32, completion: @escaping (Bool) -> Void) {
+    func deleteObject(objectID: UInt32, completion: @escaping (Bool, String?) -> Void) {
         queue.async { [self] in
             guard let device else {
-                DispatchQueue.main.async { completion(false) }
+                DispatchQueue.main.async { completion(false, L10n.current.deviceNotConnected) }
                 return
             }
             let result = LIBMTP_Delete_Object(device, objectID)
-            if result != 0 { LIBMTP_Clear_Errorstack(device) }
-            DispatchQueue.main.async { completion(result == 0) }
+            let errorText = result != 0 ? popErrorText() : nil
+            DispatchQueue.main.async { completion(result == 0, errorText) }
         }
     }
 }
